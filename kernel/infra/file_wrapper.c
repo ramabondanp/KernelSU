@@ -146,7 +146,11 @@ static int ksu_wrapper_mmap(struct file *fp, struct vm_area_struct *vma)
 {
     struct ksu_file_wrapper *data = fp->private_data;
     struct file *orig = data->orig;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+    return vfs_mmap(orig, vma);
+#else
     return orig->f_op->mmap(orig, vma);
+#endif
 }
 
 static int ksu_wrapper_flush(struct file *fp, fl_owner_t id)
@@ -371,7 +375,11 @@ static struct ksu_file_wrapper *ksu_create_file_wrapper(struct file *fp)
     p->ops.poll = fp->f_op->poll ? ksu_wrapper_poll : NULL;
     p->ops.unlocked_ioctl = fp->f_op->unlocked_ioctl ? ksu_wrapper_unlocked_ioctl : NULL;
     p->ops.compat_ioctl = fp->f_op->compat_ioctl ? ksu_wrapper_compat_ioctl : NULL;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+    p->ops.mmap = can_mmap_file(fp) ? ksu_wrapper_mmap : NULL;
+#else
     p->ops.mmap = fp->f_op->mmap ? ksu_wrapper_mmap : NULL;
+#endif
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
     p->ops.fop_flags = fp->f_op->fop_flags;
 #else
