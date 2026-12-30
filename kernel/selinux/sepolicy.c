@@ -13,6 +13,9 @@
 #include "sepolicy.h"
 #include "klog.h" // IWYU pragma: keep
 #include "ss/symtab.h"
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 20, 0)
+#include "legacy_policy.h"
+#endif
 
 #define KSU_SUPPORT_ADD_TYPE
 
@@ -52,6 +55,24 @@ static bool set_type_state(struct policydb *db, const char *type_name, bool perm
 static void add_typeattribute_raw(struct policydb *db, struct type_datum *type, struct type_datum *attr);
 
 static bool add_typeattribute(struct policydb *db, const char *type, const char *attr);
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 20, 0)
+/*
+ * put_entry() does not check for space on 4.19, so db->len must never be less
+ * than what policydb_write() stores. A new ebitmap node takes this many bytes.
+ */
+#define KSU_EBITMAP_NODE_SIZE (sizeof(u32) + sizeof(u64))
+static int ksu_ebitmap_set_bit(struct policydb *db, struct ebitmap *e, unsigned long bit, int value)
+{
+    int ret = ebitmap_set_bit(e, bit, value);
+
+    if (!ret && value)
+        db->len += KSU_EBITMAP_NODE_SIZE;
+    return ret;
+}
+#else
+#define ksu_ebitmap_set_bit(db, e, bit, value) ebitmap_set_bit(e, bit, value)
+#endif
 
 static const struct policydb *ksu_original_types_policy;
 static u32 ksu_original_types_limit;
@@ -150,6 +171,14 @@ static bool is_redundant_avtab_node(struct avtab_node *node)
     return node->datum.u.data == 0U;
 }
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 20, 0)
+#define ksu_avtab_head(tab, i) ((struct avtab_node *)flex_array_get_ptr((tab)->htable, i))
+#define ksu_avtab_set_head(tab, i, n) flex_array_put_ptr((tab)->htable, i, n, GFP_KERNEL | __GFP_ZERO)
+#else
+#define ksu_avtab_head(tab, i) ((tab)->htable[i])
+#define ksu_avtab_set_head(tab, i, n) ((tab)->htable[i] = (n), 0)
+#endif
+
 static bool remove_avtab_node(struct policydb *db, struct avtab_node *node)
 {
     int i;
@@ -167,14 +196,18 @@ static bool remove_avtab_node(struct policydb *db, struct avtab_node *node)
 
     for (i = 0; i < db->te_avtab.nslot; i++) {
         prev = NULL;
-        for (n = db->te_avtab.htable[i]; n; prev = n, n = n->next) {
+        for (n = ksu_avtab_head(&db->te_avtab, i); n; prev = n, n = n->next) {
             if (n != node)
                 continue;
+
+            // Only this call may allocate, so make it before the unlink
+            if (ksu_avtab_set_head(&removed, 0, n))
+                return false;
 
             if (prev)
                 prev->next = n->next;
             else
-                db->te_avtab.htable[i] = n->next;
+                (void)ksu_avtab_set_head(&db->te_avtab, i, n->next);
 
             if (db->te_avtab.nel > 0)
                 db->te_avtab.nel--;
@@ -187,7 +220,6 @@ static bool remove_avtab_node(struct policydb *db, struct avtab_node *node)
                 // data is u32
                 shrink_size += sizeof(n->datum.u.data);
             n->next = NULL;
-            removed.htable[0] = n;
             removed.nel = 1;
             avtab_destroy(&removed);
             if (db->len >= shrink_size)
@@ -547,8 +579,10 @@ static bool add_filename_trans(struct policydb *db, const char *s, const char *t
 {
     struct type_datum *src, *tgt, *def;
     struct class_datum *cls;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)
     struct filename_trans_key *new_key = NULL;
     int rc;
+#endif
 
     src = symtab_search(&db->p_types, s);
     if (src == NULL) {
@@ -571,6 +605,46 @@ static bool add_filename_trans(struct policydb *db, const char *s, const char *t
         return false;
     }
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 20, 0)
+    struct filename_trans key = {
+        .stype = src->value,
+        .ttype = tgt->value,
+        .tclass = cls->value,
+        .name = o,
+    };
+    struct filename_trans *new_key;
+    struct filename_trans_datum *trans = hashtab_search(db->filename_trans, &key);
+
+    if (trans) {
+        // Duplicate, overwrite existing data and return
+        trans->otype = def->value;
+        return true;
+    }
+
+    trans = kzalloc(sizeof(*trans), GFP_KERNEL);
+    new_key = kmemdup(&key, sizeof(key), GFP_KERNEL);
+    if (!trans || !new_key)
+        goto free_trans;
+    new_key->name = kstrdup(o, GFP_KERNEL);
+    if (!new_key->name)
+        goto free_trans;
+    trans->otype = def->value;
+
+    // A quick filter for the lookup, not part of the written policy
+    if (ebitmap_set_bit(&db->filename_trans_ttypes, tgt->value, 1) ||
+        hashtab_insert(db->filename_trans, new_key, trans))
+        goto free_name;
+    db->len += sizeof(u32) + strlen(o) + 4 * sizeof(u32);
+    return true;
+
+free_name:
+    kfree(new_key->name);
+free_trans:
+    kfree(new_key);
+    kfree(trans);
+    pr_err("add_filename_trans: cannot add %s\n", o);
+    return false;
+#else
     struct filename_trans_key key;
     key.ttype = tgt->value;
     key.tclass = cls->value;
@@ -628,6 +702,7 @@ free_trans:
     kfree(trans);
 out:
     return false;
+#endif
 }
 
 static bool add_genfscon(struct policydb *db, const char *fs_name, const char *path, const char *context)
@@ -660,6 +735,99 @@ void *ksu_kvrealloc_compat(const void *p, size_t oldsize, size_t newsize, gfp_t 
 #define ksu_kvrealloc(p, new_size, old_size) ksu_kvrealloc_compat(p, old_size, new_size, GFP_KERNEL)
 #endif
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 20, 0)
+// Copy @old of @count elements of @size bytes to a new array with one more.
+static struct flex_array *ksu_flex_array_grow(struct flex_array *old, int size, u32 count)
+{
+    struct flex_array *fa = flex_array_alloc(size, count + 1, GFP_KERNEL | __GFP_ZERO);
+    u32 i;
+
+    if (!fa)
+        return NULL;
+    if (flex_array_prealloc(fa, 0, count + 1, GFP_KERNEL | __GFP_ZERO))
+        goto free_array;
+    for (i = 0; i < count; i++) {
+        if (flex_array_put(fa, i, flex_array_get(old, i), GFP_KERNEL))
+            goto free_array;
+    }
+    return fa;
+
+free_array:
+    flex_array_free(fa);
+    return NULL;
+}
+
+static bool add_type(struct policydb *db, const char *type_name, bool attr)
+{
+    u32 count = db->p_types.nprim, value = count + 1, i;
+    struct flex_array *attr_map = NULL, *structs = NULL, *names = NULL;
+    struct type_datum *type;
+    struct role_datum *role;
+    struct ebitmap *map;
+    char *key;
+
+    if (symtab_search(&db->p_types, type_name)) {
+        pr_warn("Type %s already exists\n", type_name);
+        return true;
+    }
+
+    type = kzalloc(sizeof(*type), GFP_KERNEL);
+    key = kstrdup(type_name, GFP_KERNEL);
+    attr_map = ksu_flex_array_grow(db->type_attr_map_array, sizeof(struct ebitmap), count);
+    structs = ksu_flex_array_grow(db->type_val_to_struct_array, sizeof(struct type_datum *), count);
+    names = ksu_flex_array_grow(db->sym_val_to_name[SYM_TYPES], sizeof(char *), count);
+    if (!type || !key || !attr_map || !structs || !names)
+        goto free_arrays;
+
+    type->primary = 1;
+    type->value = value;
+    type->attribute = attr;
+
+    map = flex_array_get(attr_map, value - 1);
+    ebitmap_init(map);
+    if (ebitmap_set_bit(map, value - 1, 1))
+        goto free_arrays;
+    // The arrays are preallocated, so these two cannot fail
+    flex_array_put_ptr(structs, value - 1, type, GFP_KERNEL);
+    flex_array_put_ptr(names, value - 1, key, GFP_KERNEL);
+
+    if (symtab_insert(&db->p_types, key, type)) {
+        ebitmap_destroy(map);
+        goto free_arrays;
+    }
+
+    flex_array_free(db->type_attr_map_array);
+    flex_array_free(db->type_val_to_struct_array);
+    flex_array_free(db->sym_val_to_name[SYM_TYPES]);
+    db->type_attr_map_array = attr_map;
+    db->type_val_to_struct_array = structs;
+    db->sym_val_to_name[SYM_TYPES] = names;
+    db->p_types.nprim = value;
+    // Name, up to four properties, then the ebitmap header and its node
+    db->len += strlen(key) + 4 * sizeof(u32) + 3 * sizeof(u32) + KSU_EBITMAP_NODE_SIZE;
+
+    for (i = 0; i < db->p_roles.nprim; i++) {
+        role = db->role_val_to_struct[i];
+        if (role && ksu_ebitmap_set_bit(db, &role->types, value - 1, 1)) {
+            pr_err("add_type: cannot add %s to a role\n", type_name);
+            return false;
+        }
+    }
+    return true;
+
+free_arrays:
+    if (names)
+        flex_array_free(names);
+    if (structs)
+        flex_array_free(structs);
+    if (attr_map)
+        flex_array_free(attr_map);
+    kfree(key);
+    kfree(type);
+    pr_err("add_type: cannot add %s\n", type_name);
+    return false;
+}
+#else
 static bool add_type(struct policydb *db, const char *type_name, bool attr)
 {
     struct type_datum *type = symtab_search(&db->p_types, type_name);
@@ -730,6 +898,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 
     return true;
 }
+#endif
 
 static bool set_type_state(struct policydb *db, const char *type_name, bool permissive)
 {
@@ -739,7 +908,7 @@ static bool set_type_state(struct policydb *db, const char *type_name, bool perm
         ksu_hashtab_for_each(db->p_types.table, node)
         {
             type = (struct type_datum *)(node->datum);
-            if (ebitmap_set_bit(&db->permissive_map, type->value, permissive))
+            if (ksu_ebitmap_set_bit(db, &db->permissive_map, type->value, permissive))
                 pr_info("Could not set bit in permissive map\n");
         };
     } else {
@@ -748,7 +917,7 @@ static bool set_type_state(struct policydb *db, const char *type_name, bool perm
             pr_info("type %s does not exist\n", type_name);
             return false;
         }
-        if (ebitmap_set_bit(&db->permissive_map, type->value, permissive)) {
+        if (ksu_ebitmap_set_bit(db, &db->permissive_map, type->value, permissive)) {
             pr_info("Could not set bit in permissive map\n");
             return false;
         }
@@ -758,8 +927,12 @@ static bool set_type_state(struct policydb *db, const char *type_name, bool perm
 
 static void add_typeattribute_raw(struct policydb *db, struct type_datum *type, struct type_datum *attr)
 {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 20, 0)
+    struct ebitmap *sattr = flex_array_get(db->type_attr_map_array, type->value - 1);
+#else
     struct ebitmap *sattr = &db->type_attr_map_array[type->value - 1];
-    ebitmap_set_bit(sattr, attr->value - 1, 1);
+#endif
+    ksu_ebitmap_set_bit(db, sattr, attr->value - 1, 1);
 
     struct hashtab_node *node;
     struct constraint_node *n;
@@ -770,7 +943,7 @@ static void add_typeattribute_raw(struct policydb *db, struct type_datum *type, 
         for (n = cls->constraints; n; n = n->next) {
             for (e = n->expr; e; e = e->next) {
                 if (e->expr_type == CEXPR_NAMES && ebitmap_get_bit(&e->type_names->types, attr->value - 1)) {
-                    ebitmap_set_bit(&e->names, type->value - 1, 1);
+                    ksu_ebitmap_set_bit(db, &e->names, type->value - 1, 1);
                 }
             }
         }
@@ -953,6 +1126,7 @@ void ksu_destroy_sepolicy(struct selinux_policy *pol)
     kfree(pol);
 }
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)
 struct selinux_policy *ksu_dup_sepolicy(struct selinux_policy *old_pol)
 {
     int ret;
@@ -1032,3 +1206,4 @@ out_free_data:
 
     return ERR_PTR(ret);
 }
+#endif

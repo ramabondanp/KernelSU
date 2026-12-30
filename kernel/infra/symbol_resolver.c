@@ -35,6 +35,21 @@ static const size_t cfi_suffix_len = sizeof(cfi_suffix) - 1;
 #if !ALWAYS_HAVE_ON_EACH_SYMBOL
 static int (*kallsyms_on_each_symbol_fn)(int (*fn)(void *, const char *, struct module *, unsigned long),
                                          void *data) = NULL;
+
+static int __nocfi ksu_walk_kallsyms(int (*fn)(void *, const char *, struct module *, unsigned long), void *data)
+{
+    int ret;
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 20, 0)
+    // The walk includes modules, and nothing else keeps them from going away
+    mutex_lock(&module_mutex);
+#endif
+    ret = kallsyms_on_each_symbol_fn(fn, data);
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 20, 0)
+    mutex_unlock(&module_mutex);
+#endif
+    return ret;
+}
 #endif
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
@@ -134,7 +149,7 @@ static __nocfi void *resolve_symbol_variant(const char *symbol_name, size_t symb
 
 #if !ALWAYS_HAVE_ON_EACH_SYMBOL
     if (kallsyms_on_each_symbol_fn) {
-        kallsyms_on_each_symbol_fn(lookup_symbol_variant_cb, &ctx);
+        ksu_walk_kallsyms(lookup_symbol_variant_cb, &ctx);
     }
     // TODO: iterate kallsyms by sprint_symbol
 #else
@@ -341,7 +356,7 @@ int __nocfi ksu_lookup_kernel_symbols(const char *const *names, unsigned long *a
     if (ret >= 0 && ctx->remaining) {
 #if !ALWAYS_HAVE_ON_EACH_SYMBOL
         if (kallsyms_on_each_symbol_fn) {
-            ret = kallsyms_on_each_symbol_fn(ksu_batch_cb, ctx);
+            ret = ksu_walk_kallsyms(ksu_batch_cb, ctx);
         } else {
             // No kallsyms walker: fall back to exact per-name lookups.
             for (i = 0; i < n; i++) {

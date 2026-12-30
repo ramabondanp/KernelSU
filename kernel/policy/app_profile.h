@@ -13,4 +13,6 @@ void escape_to_root_for_init(void);
 
 void __init ksu_app_profile_init(void);
 
+void disable_seccomp(void);
+
 #endif

@@ -56,7 +56,12 @@ kernelsu-objs += supercall/supercall.o
 
 kernelsu-objs += feature/adb_root.o
 
+ifeq ($(VERSION).$(PATCHLEVEL),4.19)
+kernelsu-objs += feature/selinux_hide_legacy.o
+kernelsu-objs += selinux/legacy_policy.o
+else
 kernelsu-objs += feature/selinux_hide.o
+endif
 kernelsu-objs += feature/shell_su_adb_only.o
 
 ifdef KBUILD_EXTMOD
@@ -92,6 +97,9 @@ endif
 endif
 
 ccflags-y += -I$(KSU_KERNEL_DIR) -I$(KSU_KERNEL_DIR)/include
+ifeq ($(VERSION).$(PATCHLEVEL),4.19)
+ccflags-y += -include $(KSU_KERNEL_DIR)/include/legacy.h
+endif
 
 # preinit runner: a static nolibc binary embedded into kernelsu, see preinit/.
 # It is built against the installed UAPI headers of the target kernel
@@ -141,6 +149,10 @@ obj-$(CONFIG_KSU) += kernelsu.o
 
 MDIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 
+ifneq ($(KSU_GIT_VERSION),)
+# Set by the caller, for a copy without the KernelSU history
+KSU_GIT_VERSION_VALID := 1
+else
 # Workaround bazel
 # https://github.com/tiann/KernelSU/pull/316#issuecomment-1479043219
 GIT := $(shell PATH="$$PATH":/usr/bin:/usr/local/bin which git)
@@ -160,6 +172,7 @@ endif
 endif
 else
 $(warning -- KernelSU: Git not detected, make sure git is installed in your PATH!)
+endif
 endif
 
 

@@ -13,7 +13,9 @@
 #include <linux/syscalls.h>
 #include <linux/task_work.h>
 #include <linux/version.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 2, 0)
 #include <uapi/linux/mount.h>
+#endif
 
 #include "arch.h"
 #include "klog.h" // IWYU pragma: keep
@@ -21,8 +23,32 @@
 #include "infra/su_mount_ns.h"
 #include "util.h"
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
 extern int path_mount(const char *dev_name, struct path *path, const char *type_page, unsigned long flags,
                       void *data_page);
+#endif
+
+// Make the root mount of the current mount namespace private
+static int ksu_make_root_private(void)
+{
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
+    mm_segment_t old_fs = get_fs();
+    long ret;
+
+    set_fs(KERNEL_DS);
+    ret = do_mount(NULL, (const char __user *)"/", NULL, MS_PRIVATE | MS_REC, NULL);
+    set_fs(old_fs);
+    return ret;
+#else
+    struct path root_path;
+    int ret;
+
+    get_fs_root(current->fs, &root_path);
+    ret = path_mount(NULL, &root_path, NULL, MS_PRIVATE | MS_REC, NULL);
+    path_put(&root_path);
+    return ret;
+#endif
+}
 
 // global mode , need CAP_SYS_ADMIN and CAP_SYS_CHROOT to perform setns
 static void ksu_mnt_ns_global(void)
@@ -68,7 +94,11 @@ try_setns:
         goto out;
     }
     struct path ns_path;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 5, 0)
+    long ret = PTR_ERR_OR_ZERO(ns_get_path(&ns_path, pid1_task, &mntns_operations));
+#else
     long ret = ns_get_path(&ns_path, pid1_task, &mntns_operations);
+#endif
     put_task_struct(pid1_task);
     if (ret) {
         pr_warn("failed get path for init mount namespace: %ld\n", ret);
@@ -123,11 +153,7 @@ static void ksu_mnt_ns_individual(void)
     }
 
     // make root mount private
-    struct path root_path;
-    get_fs_root(current->fs, &root_path);
-    int pm_ret = path_mount(NULL, &root_path, NULL, MS_PRIVATE | MS_REC, NULL);
-    path_put(&root_path);
-
+    int pm_ret = ksu_make_root_private();
     if (pm_ret < 0) {
         pr_err("failed to make root private, err: %d\n", pm_ret);
     }

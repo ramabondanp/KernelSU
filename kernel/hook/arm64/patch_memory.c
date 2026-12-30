@@ -20,6 +20,46 @@
 // init_mm page tables. Returns the physical address on success, or writes
 // a non-zero error to *err. Callers must check *err before using the result,
 // since physical address 0 is a valid address.
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
+// No p4d level here, and p?d_bad() is also true for a block mapping
+unsigned long phys_from_virt(unsigned long addr, int *err)
+{
+    pgd_t *pgd = pgd_offset_k(addr);
+    pud_t *pud;
+    pmd_t *pmd;
+    pte_t *pte;
+
+    *err = 0;
+
+    if (pgd_none(*pgd) || pgd_bad(*pgd))
+        goto fail;
+
+    pud = pud_offset(pgd, addr);
+    if (pud_none(*pud))
+        goto fail;
+    if (pud_sect(*pud))
+        return __pud_to_phys(*pud) + (addr & ~PUD_MASK);
+    if (pud_bad(*pud))
+        goto fail;
+
+    pmd = pmd_offset(pud, addr);
+    if (pmd_none(*pmd))
+        goto fail;
+    if (pmd_sect(*pmd))
+        return __pmd_to_phys(*pmd) + (addr & ~PMD_MASK);
+    if (pmd_bad(*pmd))
+        goto fail;
+
+    pte = pte_offset_kernel(pmd, addr);
+    if (!pte_present(*pte))
+        goto fail;
+    return __pte_to_phys(*pte) + (addr & ~PAGE_MASK);
+
+fail:
+    *err = -ENOENT;
+    return 0;
+}
+#else
 unsigned long phys_from_virt(unsigned long addr, int *err)
 {
     struct mm_struct *mm = &init_mm;
@@ -75,6 +115,7 @@ fail:
     *err = -ENOENT;
     return 0;
 }
+#endif
 
 // This function appears in 5.14:
 // https://github.com/torvalds/linux/commit/fade9c2c6ee2baea7df8e6059b3f143c681e5ce4#diff-fc9ef24572e183c6c049b5ae8029762159787f8669d909452bdf40db748f94a7L52
